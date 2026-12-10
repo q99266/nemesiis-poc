@@ -185,6 +185,7 @@ python3 nemesiis_ultimate.py scan -f targets.csv --lport 20099
    - AppPool 有读 WinSxS 权限
    - 无 WAF 拦截 U+2028/弯引号/遍历序列
 5. **装离线包 (.NET 4.8 累积更新) 后 default.aspx 会变成 4349B 明文形态，不可用**——只能利用系统安装镜像 (ISO) 自带的 DCS 压缩页面
+6. **⚠️ 打补丁后必须 rotate machine keys**——攻击者已观测到窃取 `.NET` machine keys（`HKLM\SOFTWARE\Microsoft\ASP.NET\4.0.30319.0\AutoGenKeys` 及 `machineKey` 配置），凭伪造 ViewState 可在打补丁后重新进场。**打补丁 + 重启 IIS + rotate machine keys** 三步缺一不可
 
 ---
 
